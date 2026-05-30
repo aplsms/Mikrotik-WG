@@ -1,0 +1,5 @@
+click>=8.1
+paramiko>=3.4
+cryptography>=42.0
+qrcode>=7.4
+pillow>=10.0

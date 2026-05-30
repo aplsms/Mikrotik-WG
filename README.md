@@ -19,8 +19,8 @@ Client keys and configurations are stored locally; the router is updated over SS
 
 ```bash
 # Clone the repo
-git clone https://github.com/youruser/mikrotik-wg.git
-cd mikrotik-wg
+git clone https://github.com/aplsms/Mikrotik-WG.git
+cd Mikrotik-WG
 
 # Create and activate a virtual environment (recommended)
 python3 -m venv .venv
@@ -224,13 +224,13 @@ Downloads peers from the router and creates local records for any that are missi
 
 If a peer has no `name` on the router but has a RouterOS comment (`;;; Andrii-iPhone`), the comment is used as the peer name.
 
-**Important:** MikroTik never stores client private keys.  
+__Important:__ MikroTik never stores client private keys.  
 Peers imported via `pull` have `"imported": true` and an empty `private_key`.  
 Use `change-key <name>` to generate a new keypair and push the public key to the router.
 
 Output per peer:
 
-```
+```md
   [import] phone1                 IP=10.10.0.2  (no private key — use change-key to rotate)
   [skip]   laptop                 (exists locally — use --update to overwrite)
   [update] desktop                IP=10.10.0.4  (public-key updated)
@@ -267,7 +267,7 @@ python3 wg_mikrotik.py create NAME [OPTIONS]
 IP addresses are allocated sequentially from the configured subnet.  
 The counter is stored in `config.json` (`next_ip_index`) and never reuses released IPs.
 
-**Pre-shared key (PSK):** every new peer automatically gets a WireGuard pre-shared key.  
+__Pre-shared key (PSK):__ every new peer automatically gets a WireGuard pre-shared key.  
 It is generated locally, stored in the client JSON as `preshared_key`, pushed to the router as `preshared-key`, and included in exported `.conf` files and QR codes as `PresharedKey`.  
 The PSK provides an extra layer of symmetric encryption on top of the standard Diffie-Hellman handshake (post-quantum resistance).
 
@@ -430,12 +430,12 @@ add listen-port=51820 mtu=1420 name=wg0
 add allowed-address=10.10.0.2/32 interface=wg0 name=phone1 public-key="..."
 ```
 
-**`--no-private-keys`** — omits the `set private-key` line from the RSC and sets
+__`--no-private-keys`__ — omits the `set private-key` line from the RSC and sets
 `private_key: ""` in the JSON. Use this for a backup you can share or commit to version control.
 
 **`--show-sensitive`** — after saving the files, prints the server keys and address to stdout:
 
-```
+```ini
 ────────────────────────────────────────────────────────────
   SENSITIVE SERVER KEYS
 ────────────────────────────────────────────────────────────
@@ -482,7 +482,7 @@ export MIKROTIK_DEBUG=1
 
 With `--debug` enabled each SSH interaction is printed to **stderr**:
 
-```
+```ini
 [ssh] connecting  admin@192.168.88.1:22  auth=password
 [ssh] connected
 [ssh] → /interface/wireguard/peers/print detail
@@ -513,7 +513,7 @@ python3 wg_mikrotik.py init --ssh-key ~/.ssh/mikrotik
 
 All data is stored in `~/.mikrotik-wg/` and is **never committed to git** (see `.gitignore`).
 
-```
+```ini
 ~/.mikrotik-wg/
 ├── config.json          # Router connection + WireGuard server settings
 ├── clients/
@@ -566,9 +566,9 @@ All data is stored in `~/.mikrotik-wg/` and is **never committed to git** (see `
   "dns": null,
   "keepalive": 25,
   "created": "2024-01-01T12:00:00.000000",
-  "imported": true,        
-  "pull_updated": "...",   
-  "key_rotated": "..."     
+  "imported": true,
+  "pull_updated": "...",
+  "key_rotated": "..."
 }
 ```
 

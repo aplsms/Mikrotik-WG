@@ -83,6 +83,7 @@ You will be prompted for:
 | Client address subnet | `10.10.0.0/24` |
 | DNS server(s) for clients | `1.1.1.1` |
 | Split-tunnel networks | `10.0.0.0/8,192.168.1.0/24` *(leave empty for full-tunnel)* |
+| Home networks | `192.168.1.0/24,10.0.0.0/8` *(leave empty to skip)* |
 
 On success the server's public key is fetched from the router and everything is saved to `~/.mikrotik-wg/config.json`.
 
@@ -100,10 +101,14 @@ A keypair **and a WireGuard pre-shared key** are generated automatically and pus
 # Terminal QR code — scan with the WireGuard app
 python3 wg_mikrotik.py qrcode phone1
 
-# .conf file — import manually or via AirDrop / SCP
-python3 wg_mikrotik.py config-file phone1
+# Home-networks-only tunnel (routes only your LAN/home CIDRs via VPN)
+python3 wg_mikrotik.py qrcode phone1 --home
+python3 wg_mikrotik.py config-file phone1 --home
 
-# Split-tunnel config (uses networks stored in config.json)
+# Full tunnel (explicit 0.0.0.0/0 override)
+python3 wg_mikrotik.py config-file phone1 --full-tunnel
+
+# Split-tunnel config (uses split_networks stored in config.json)
 python3 wg_mikrotik.py config-file phone1 --split-tunnel
 python3 wg_mikrotik.py qrcode phone1 --split-tunnel
 ```
@@ -125,7 +130,8 @@ All options are prompted interactively if not passed as flags.
 
 | Option | Default | Description |
 |---|---|---|
-| `--split-networks` | *(empty)* | Comma-separated networks to route via VPN for split-tunnel configs (e.g. `10.0.0.0/8,192.168.1.0/24`). Stored in `config.json`; used by `config-file --split-tunnel` and `qrcode --split-tunnel`. Leave empty for full-tunnel. |
+| `--split-networks` | *(empty)* | Comma-separated networks for split-tunnel configs (e.g. `10.0.0.0/8,192.168.1.0/24`). Used by `--split-tunnel`. |
+| `--home-networks` | *(empty)* | Comma-separated LAN/home CIDRs (e.g. `192.168.1.0/24`). Used by `--home`. Leave empty to skip. |
 
 > Use `import` instead of `init` if the router already has a running WireGuard setup — it auto-detects the subnet and imports all peers in one step.
 
@@ -153,6 +159,7 @@ A single-command alternative to `init` + `pull` for routers that already have Wi
 | `-e / --endpoint` | Public endpoint `host:port` — cannot be auto-detected, prompted if omitted |
 | `--dns` | Default DNS for generated client configs (default `1.1.1.1`) |
 | `--split-networks` | Comma-separated networks for split-tunnel configs (stored in `config.json`) |
+| `--home-networks` | Comma-separated LAN/home CIDRs (stored in `config.json`) |
 | `--no-peers` | Import interface settings only, skip peers |
 | `-u / --update-peers` | Overwrite existing local peer records with router data |
 | `--force` | Overwrite an existing `config.json` |
@@ -163,7 +170,8 @@ If a peer has no `name` set but has a RouterOS comment (e.g. `;;; Andrii-iPhone`
 **Example — first-time setup on a machine that has never run this tool:**
 
 ```bash
-python3 wg_mikrotik.py --host 192.168.88.1 --user admin import
+python3 wg_mikrotik.py --host 192.168.88.1 --user admin import \
+  --home-networks "192.168.1.0/24"
 # prompts: SSH password, endpoint, then imports everything
 ```
 
@@ -185,6 +193,7 @@ python3 wg_mikrotik.py status
 ```
 
 Prints the saved router/WireGuard settings and a table of all locally stored clients.  
+`home_networks` and `split_networks` are shown when configured.  
 Clients imported without a private key are flagged as `no private key`.
 
 ---
@@ -211,26 +220,27 @@ Fetches all WireGuard peers from the router and shows whether each one has a mat
 ### `pull` — import peers from router
 
 ```sh
-python3 wg_mikrotik.py pull [-i INTERFACE] [-u] [--refresh-server-key]
+python3 wg_mikrotik.py pull [NAME] [-i INTERFACE] [-u] [--refresh-server-key]
 ```
 
-Downloads peers from the router and creates local records for any that are missing.
+Downloads peers from the router and creates local records for any that are missing.  
+Pass an optional `NAME` to pull only that single peer; omit it to pull all peers on the interface.
 
 | Option | Effect |
 |---|---|
+| `NAME` | Optional peer name — pull only this peer |
 | `-i / --interface` | Limit to one WireGuard interface |
 | `-u / --update` | Merge router data into existing local records (preserves private key) |
 | `--refresh-server-key` | Re-read the server public key and update `config.json` |
 
-If a peer has no `name` on the router but has a RouterOS comment (`;;; Andrii-iPhone`), the comment is used as the peer name.
-
-__Important:__ MikroTik never stores client private keys.  
-Peers imported via `pull` have `"imported": true` and an empty `private_key`.  
-Use `change-key <name>` to generate a new keypair and push the public key to the router.
+**Peer identification:**  
+Peers are matched to local records by **public key** (primary identifier).  
+Name is used as a fallback only when the key is not yet known locally.  
+This means a peer renamed on the router is still matched correctly — only the `name` field inside the local JSON is updated, no duplicate record is created.
 
 Output per peer:
 
-```md
+```
   [import] phone1                 IP=10.10.0.2  (no private key — use change-key to rotate)
   [skip]   laptop                 (exists locally — use --update to overwrite)
   [update] desktop                IP=10.10.0.4  (public-key updated)
@@ -238,15 +248,56 @@ Output per peer:
 Done: 1 imported, 1 updated, 1 skipped.
 ```
 
+__Important:__ MikroTik never stores client private keys.  
+Peers imported via `pull` have `"imported": true` and an empty `private_key`.  
+Use `change-key <name>` to generate a new keypair and push the public key to the router.
+
+---
+
+### `push` — push local client to router
+
+```sh
+python3 wg_mikrotik.py push NAME
+```
+
+Pushes a single locally stored client configuration to the router.
+
+- **Peer already exists** — updates `public-key`, `allowed-address`, and `preshared-key` on the router peer.
+- **Peer missing** — creates it on the router with all fields from the local record.
+
+Peer lookup on the router uses the **public key** as the primary identifier (name as fallback), so the command works correctly even if the peer was renamed on the router.
+
+Typical use cases:
+
+```bash
+# Re-push after a local edit
+python3 wg_mikrotik.py push laptop
+
+# Restore a peer that was accidentally removed from the router
+python3 wg_mikrotik.py push phone1
+```
+
 ---
 
 ### `show` — client details
 
 ```sh
-python3 wg_mikrotik.py show NAME
+python3 wg_mikrotik.py show NAME [--secret]
 ```
 
-Prints full details of a locally stored client including import status and key rotation history.
+Prints full details of a locally stored client.
+
+| Option | Description |
+|---|---|
+| `--secret` | Also print the private key and preshared key (hidden by default) |
+
+```bash
+# Normal output — sensitive keys hidden
+python3 wg_mikrotik.py show phone1
+
+# Reveal private key and preshared key
+python3 wg_mikrotik.py show phone1 --secret
+```
 
 ---
 
@@ -301,15 +352,16 @@ python3 wg_mikrotik.py edit NAME [OPTIONS]
 
 ---
 
-### `change-key` — rotate client keypair
+### `change-key` — rotate client keypair and PSK
 
 ```sh
 python3 wg_mikrotik.py change-key NAME
 ```
 
 1. Generates a new X25519 keypair locally.
-2. Pushes the new public key to the router peer.
-3. Saves the new private key to `~/.mikrotik-wg/keys/<name>.key`.
+2. Generates a new pre-shared key.
+3. Pushes both the new public key and new PSK to the router peer in a single command.
+4. Saves all updated keys to the local record and `~/.mikrotik-wg/keys/<name>.key`.
 
 After running this command the client device must receive the new config via `config-file` or `qrcode`.  
 This is also the way to activate an imported peer that was created without a private key.
@@ -319,7 +371,7 @@ This is also the way to activate an imported peer that was created without a pri
 ### `config-file` — export `.conf` file
 
 ```sh
-python3 wg_mikrotik.py config-file NAME [-o OUTPUT] [--stdout] [--split-tunnel]
+python3 wg_mikrotik.py config-file NAME [-o OUTPUT] [--stdout] [--home|--full-tunnel|--split-tunnel]
 ```
 
 Writes a standard WireGuard configuration file.
@@ -328,7 +380,12 @@ Writes a standard WireGuard configuration file.
 |---|---|
 | `-o / --output` | Output file path (default: `<name>.conf`) |
 | `--stdout` | Print to stdout instead of writing a file |
-| `-s / --split-tunnel` | Replace `AllowedIPs` with the `split_networks` stored in `config.json` |
+| `--home` | Set `AllowedIPs` to `home_networks` from `config.json` |
+| `--full-tunnel` | Set `AllowedIPs` to `0.0.0.0/0, ::/0` (explicit override) |
+| `-s / --split-tunnel` | Set `AllowedIPs` to `split_networks` from `config.json` |
+
+`--home`, `--full-tunnel`, and `--split-tunnel` are mutually exclusive.  
+Without any flag, the client's stored `allowed_ips` is used (default `0.0.0.0/0, ::/0`).
 
 Full-tunnel output (default):
 
@@ -346,31 +403,35 @@ Endpoint = vpn.example.com:51820
 PersistentKeepalive = 25
 ```
 
-Split-tunnel output (`--split-tunnel`, using `split_networks` from `config.json`):
+Home-networks output (`--home`, using `home_networks` from `config.json`):
 
 ```ini
 [Peer]
 PublicKey = <server public key>
 PresharedKey = <pre-shared key>
-AllowedIPs = 10.0.0.0/8, 192.168.1.0/24
+AllowedIPs = 192.168.1.0/24, 10.0.0.0/8
 Endpoint = vpn.example.com:51820
 PersistentKeepalive = 25
 ```
 
-`--split-tunnel` requires `split_networks` to be set in `config.json` (via `init --split-networks` or `import --split-networks`). The command exits with an error if none is configured.
+Each tunnel mode flag requires the corresponding field to be set in `config.json` (via `init` or `import`). The command exits with an error if the required field is missing.
 
 ---
 
 ### `qrcode` — show QR code
 
 ```sh
-python3 wg_mikrotik.py qrcode NAME [-s OUTPUT.png] [--split-tunnel]
+python3 wg_mikrotik.py qrcode NAME [-s OUTPUT.png] [--home|--full-tunnel|--split-tunnel]
 ```
 
 | Option | Description |
 |---|---|
 | `-s / --save` | Save as PNG image (requires `pillow`) |
-| `--split-tunnel` | Use `split_networks` from `config.json` as `AllowedIPs` (same behaviour as `config-file --split-tunnel`) |
+| `--home` | Use `home_networks` from `config.json` as `AllowedIPs` |
+| `--full-tunnel` | Use `0.0.0.0/0, ::/0` as `AllowedIPs` (explicit override) |
+| `--split-tunnel` | Use `split_networks` from `config.json` as `AllowedIPs` |
+
+`--home`, `--full-tunnel`, and `--split-tunnel` are mutually exclusive — same behaviour as `config-file`.
 
 Without `--save`, prints an ASCII QR code in the terminal — scan directly with the WireGuard mobile app.
 
@@ -435,7 +496,7 @@ __`--no-private-keys`__ — omits the `set private-key` line from the RSC and se
 
 **`--show-sensitive`** — after saving the files, prints the server keys and address to stdout:
 
-```ini
+```
 ────────────────────────────────────────────────────────────
   SENSITIVE SERVER KEYS
 ────────────────────────────────────────────────────────────
@@ -482,7 +543,7 @@ export MIKROTIK_DEBUG=1
 
 With `--debug` enabled each SSH interaction is printed to **stderr**:
 
-```ini
+```
 [ssh] connecting  admin@192.168.88.1:22  auth=password
 [ssh] connected
 [ssh] → /interface/wireguard/peers/print detail
@@ -513,7 +574,7 @@ python3 wg_mikrotik.py init --ssh-key ~/.ssh/mikrotik
 
 All data is stored in `~/.mikrotik-wg/` and is **never committed to git** (see `.gitignore`).
 
-```ini
+```
 ~/.mikrotik-wg/
 ├── config.json          # Router connection + WireGuard server settings
 ├── clients/
@@ -545,12 +606,15 @@ All data is stored in `~/.mikrotik-wg/` and is **never committed to git** (see `
     "dns": "1.1.1.1",
     "subnet": "10.10.0.0/24",
     "next_ip_index": 3,
-    "split_networks": "10.0.0.0/8,192.168.1.0/24"
+    "split_networks": null,
+    "home_networks": "192.168.1.0/24,10.0.0.0/8"
   }
 }
 ```
 
-`split_networks` is `null` when full-tunnel is the default. Set it via `init --split-networks` or `import --split-networks` and it will be used whenever `--split-tunnel` is passed to `config-file` or `qrcode`.
+- `password` and `ssh_key` are mutually exclusive — set one, leave the other `null`.
+- `split_networks` is `null` when not configured. Set via `init --split-networks` or `import --split-networks`; used by `--split-tunnel`.
+- `home_networks` is `null` when not configured. Set via `init --home-networks` or `import --home-networks`; used by `--home`.
 
 ### Client record structure (`clients/<name>.json`)
 
@@ -572,7 +636,7 @@ All data is stored in `~/.mikrotik-wg/` and is **never committed to git** (see `
 }
 ```
 
-`preshared_key` is generated automatically for every peer created with `create`.  
+`preshared_key` is generated automatically for every peer created with `create` and rotated by `change-key`.  
 Peers imported via `pull` or `import` will have an empty `preshared_key` (the router does not expose PSKs via `print detail`).
 
 ---
@@ -583,9 +647,10 @@ Peers imported via `pull` or `import` will have an empty `preshared_key` (the ro
 
 ```bash
 python3 wg_mikrotik.py create laptop --dns "1.1.1.1, 8.8.8.8"
-python3 wg_mikrotik.py qrcode laptop                          # full-tunnel, scan on mobile
-python3 wg_mikrotik.py qrcode laptop --split-tunnel           # split-tunnel QR code
-python3 wg_mikrotik.py config-file laptop --split-tunnel      # split-tunnel .conf for desktop
+python3 wg_mikrotik.py qrcode laptop                   # full-tunnel, scan on mobile
+python3 wg_mikrotik.py qrcode laptop --home            # home-networks-only QR code
+python3 wg_mikrotik.py config-file laptop --home       # home-networks-only .conf
+python3 wg_mikrotik.py config-file laptop --full-tunnel # explicit 0.0.0.0/0 .conf
 ```
 
 ### Bootstrap from a router that already has WireGuard running
@@ -593,11 +658,29 @@ python3 wg_mikrotik.py config-file laptop --split-tunnel      # split-tunnel .co
 ```bash
 # Single command — auto-detects subnet, imports all peers
 python3 wg_mikrotik.py --host 192.168.88.1 --user admin import \
+  --home-networks "192.168.1.0/24,10.0.0.0/8" \
   --split-networks "10.0.0.0/8,192.168.88.0/24"
 
 # For each imported peer without a private key:
-python3 wg_mikrotik.py change-key phone1   # generate new key, push to router
+python3 wg_mikrotik.py change-key phone1   # generate new keypair + PSK, push to router
 python3 wg_mikrotik.py qrcode phone1       # send new config to device
+```
+
+### Pull a single peer from the router
+
+```bash
+# Sync only one peer
+python3 wg_mikrotik.py pull phone1
+
+# Overwrite local record with router data
+python3 wg_mikrotik.py pull phone1 --update
+```
+
+### Restore a peer that was removed from the router
+
+```bash
+# Push local record back to the router
+python3 wg_mikrotik.py push phone1
 ```
 
 ### Sync after manual router changes
@@ -613,8 +696,15 @@ python3 wg_mikrotik.py pull --update --refresh-server-key
 ### Rotate a compromised key
 
 ```bash
+# Rotates keypair AND preshared key, updates both on the router
 python3 wg_mikrotik.py change-key laptop
 python3 wg_mikrotik.py config-file laptop -o laptop-new.conf
+```
+
+### Inspect sensitive keys
+
+```bash
+python3 wg_mikrotik.py show phone1 --secret
 ```
 
 ### Regular backup
@@ -630,8 +720,8 @@ python3 wg_mikrotik.py backup
 
 - **Private keys** are stored in `~/.mikrotik-wg/keys/` with `0600` permissions.  
    The `keys/` directory itself is `0700`.
-- **Pre-shared keys** are stored in the client JSON alongside the private key and are included in  
-   exported `.conf` files and QR codes. Treat them with the same care as private keys.
+- **Pre-shared keys** are generated for every new peer and rotated by `change-key`.  
+   They are stored in the client JSON and included in exported `.conf` files and QR codes. Treat them with the same care as private keys.
 - `config.json` contains the router password in plaintext — secure the `~/.mikrotik-wg/` directory  
    or use SSH key authentication and leave `password` as `null`.
 - The entire `~/.mikrotik-wg/` directory is excluded from git via `.gitignore`.

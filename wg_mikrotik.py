@@ -168,6 +168,31 @@ def build_wg_config(client: Dict, server: Dict,
     )
 
 
+def resolve_allowed_override(server: Dict,
+                             home: bool,
+                             split_tunnel: bool,
+                             full_tunnel: bool) -> Optional[str]:
+    """Return the AllowedIPs override string, or None to use the client default."""
+    if sum([home, split_tunnel, full_tunnel]) > 1:
+        click.echo("Use only one of --home, --split-tunnel, --full-tunnel.", err=True)
+        sys.exit(1)
+    if home:
+        val = server.get('home_networks')
+        if not val:
+            click.echo("No home_networks configured. Run init or import with --home-networks.", err=True)
+            sys.exit(1)
+        return val
+    if split_tunnel:
+        val = server.get('split_networks')
+        if not val:
+            click.echo("No split_networks configured. Run init or import with --split-networks.", err=True)
+            sys.exit(1)
+        return val
+    if full_tunnel:
+        return '0.0.0.0/0, ::/0'
+    return None
+
+
 # ── SSH ────────────────────────────────────────────────────────────────────────
 
 class RouterSSH:
@@ -256,18 +281,22 @@ def make_ssh(ctx: click.Context) -> RouterSSH:
 
 
 def find_peer(ssh: RouterSSH, name: str, pubkey: Optional[str] = None) -> Optional[Dict]:
-    """Return the first matching peer record from the router, or None."""
-    records = parse_ros_records(
-        ssh.run(f'/interface/wireguard/peers/print detail where name="{name}"')
-    )
-    if records:
-        return records[0]
+    """Return the first matching peer record from the router, or None.
+
+    Public key is the primary identifier; name is a fallback for peers whose
+    key is not yet known (e.g. freshly imported records with empty public_key).
+    """
     if pubkey:
         records = parse_ros_records(
             ssh.run(f'/interface/wireguard/peers/print detail where public-key="{pubkey}"')
         )
         if records:
             return records[0]
+    records = parse_ros_records(
+        ssh.run(f'/interface/wireguard/peers/print detail where name="{name}"')
+    )
+    if records:
+        return records[0]
     return None
 
 
@@ -308,8 +337,11 @@ def cli(ctx, host, port, user, password, key, debug):
 @click.option('--split-networks',  default='',
               prompt='Split-tunnel networks (comma-separated, leave empty for full-tunnel)',
               help='Networks routed via VPN for split-tunnel configs (e.g. 10.0.0.0/8,192.168.1.0/24)')
+@click.option('--home-networks',   default='',
+              prompt='Home networks (comma-separated, leave empty to skip)',
+              help='LAN/home CIDRs routed via VPN for home-only configs (e.g. 192.168.1.0/24,10.0.0.0/8)')
 @click.pass_context
-def init(ctx, host, port, user, password, ssh_key, interface, endpoint, subnet, dns, split_networks):
+def init(ctx, host, port, user, password, ssh_key, interface, endpoint, subnet, dns, split_networks, home_networks):
     """Initialize local config and fetch server public key from router."""
     ensure_dirs()
     debug = ctx.obj.get('debug', False)
@@ -357,6 +389,7 @@ def init(ctx, host, port, user, password, ssh_key, interface, endpoint, subnet, 
             'subnet':         str(net),
             'next_ip_index':  1,
             'split_networks': split_networks.strip() or None,
+            'home_networks':  home_networks.strip()  or None,
         },
     }
     save_config(config)
@@ -379,8 +412,10 @@ def init(ctx, host, port, user, password, ssh_key, interface, endpoint, subnet, 
               help='Overwrite existing config.json if it already exists')
 @click.option('--split-networks', default=None,
               help='Networks routed via VPN for split-tunnel configs (e.g. 10.0.0.0/8,192.168.1.0/24)')
+@click.option('--home-networks',  default=None,
+              help='LAN/home CIDRs routed via VPN for home-only configs (e.g. 192.168.1.0/24,10.0.0.0/8)')
 @click.pass_context
-def import_config(ctx, interface, endpoint, dns, no_peers, update_peers, force, split_networks):
+def import_config(ctx, interface, endpoint, dns, no_peers, update_peers, force, split_networks, home_networks):
     """Bootstrap local config by reading everything from the router.
 
     Connects to the router, reads the WireGuard interface (public key,
@@ -536,6 +571,7 @@ def import_config(ctx, interface, endpoint, dns, no_peers, update_peers, force, 
             'subnet':         subnet,
             'next_ip_index':  next_idx,
             'split_networks': (split_networks or '').strip() or None,
+            'home_networks':  (home_networks  or '').strip() or None,
         },
     }
     save_config(config)
@@ -613,12 +649,16 @@ def status():
     r, w    = config['router'], config['wireguard']
     clients = sorted(CLIENTS_DIR.glob('*.json'))
 
-    click.echo(f"Router    : {r['host']}:{r.get('port', 22)}")
-    click.echo(f"Interface : {w['interface']}")
-    click.echo(f"Endpoint  : {w['endpoint']}")
-    click.echo(f"Subnet    : {w['subnet']}")
-    click.echo(f"Server key: {w.get('public_key', 'unknown')}")
-    click.echo(f"Clients   : {len(clients)}")
+    click.echo(f"Router        : {r['host']}:{r.get('port', 22)}")
+    click.echo(f"Interface     : {w['interface']}")
+    click.echo(f"Endpoint      : {w['endpoint']}")
+    click.echo(f"Subnet        : {w['subnet']}")
+    click.echo(f"Server key    : {w.get('public_key', 'unknown')}")
+    if w.get('home_networks'):
+        click.echo(f"Home networks : {w['home_networks']}")
+    if w.get('split_networks'):
+        click.echo(f"Split networks: {w['split_networks']}")
+    click.echo(f"Clients       : {len(clients)}")
 
     if clients:
         click.echo()
@@ -670,6 +710,7 @@ def list_peers(ctx, interface):
 # ── pull ───────────────────────────────────────────────────────────────────────
 
 @cli.command()
+@click.argument('name', default=None, required=False)
 @click.option('--interface', '-i', default=None,
               help='Limit to one WireGuard interface (default: configured interface)')
 @click.option('--update', '-u', is_flag=True,
@@ -677,9 +718,11 @@ def list_peers(ctx, interface):
 @click.option('--refresh-server-key', is_flag=True,
               help='Re-fetch the server public key and update local config')
 @click.pass_context
-def pull(ctx, interface, update, refresh_server_key):
-    """Download existing peers from the router into local storage.
+def pull(ctx, name, interface, update, refresh_server_key):
+    """Download peers from the router into local storage.
 
+    Pass an optional NAME to pull only that single peer.
+    Without NAME all peers on the interface are pulled.
     Peers that already have a local record are skipped unless --update is given.
     Private keys are never stored on the router, so imported records are marked
     with  "imported": true  and have an empty private_key field.
@@ -705,37 +748,49 @@ def pull(ctx, interface, update, refresh_server_key):
             else:
                 click.echo(f"Interface '{wg_iface}' not found on router.", err=True)
 
-        peers_out = ssh.run('/interface/wireguard/peers/print detail')
+        if name:
+            peers_out = ssh.run(
+                f'/interface/wireguard/peers/print detail where name="{name}"'
+            )
+        else:
+            peers_out = ssh.run('/interface/wireguard/peers/print detail')
 
     peers = parse_ros_records(peers_out)
     peers = [p for p in peers if p.get('interface') == wg_iface]
 
     if not peers:
+        if name:
+            click.echo(f"Peer '{name}' not found on router interface '{wg_iface}'.", err=True)
+            sys.exit(1)
         click.echo(f"No peers found on interface '{wg_iface}'.")
         return
 
-    # Build set of IPs already used locally so we don't bump next_ip_index needlessly
-    existing_ips = set()
+    # Build pubkey → local file index so peers are matched by key, not name
+    local_by_key: Dict[str, Path] = {}
     for f in CLIENTS_DIR.glob('*.json'):
-        existing_ips.add(json.loads(f.read_text()).get('ip', ''))
+        pk = json.loads(f.read_text()).get('public_key', '')
+        if pk:
+            local_by_key[pk] = f
 
     n_imported = n_updated = n_skipped = 0
 
     for peer in peers:
-        name   = peer.get('name', '').strip() or peer.get(';;;', '').strip()
-        pubkey = peer.get('public-key', '')
-        raw_addr = peer.get('allowed-address') or peer.get('allowed-addresses', '')
-        ip     = raw_addr.split('/')[0].strip() if raw_addr else ''
+        peer_name = peer.get('name', '').strip() or peer.get(';;;', '').strip()
+        pubkey    = peer.get('public-key', '')
+        raw_addr  = peer.get('allowed-address') or peer.get('allowed-addresses', '')
+        ip        = raw_addr.split('/')[0].strip() if raw_addr else ''
 
-        if not name:
-            click.echo(f"  [skip] Unnamed peer with key {pubkey[:20]}…")
+        # Resolve local file: public key is the primary identifier, name is the fallback
+        cf = local_by_key.get(pubkey) or (CLIENTS_DIR / f"{peer_name}.json" if peer_name else None)
+
+        if cf is None:
+            click.echo(f"  [skip] Peer has no name and no public key — cannot store.")
             n_skipped += 1
             continue
 
-        cf = CLIENTS_DIR / f"{name}.json"
-
         if cf.exists() and not update:
-            click.echo(f"  [skip]   {name:<22} (exists locally — use --update to overwrite)")
+            label = peer_name or pubkey[:20]
+            click.echo(f"  [skip]   {label:<22} (exists locally — use --update to overwrite)")
             n_skipped += 1
             continue
 
@@ -749,15 +804,22 @@ def pull(ctx, interface, update, refresh_server_key):
             if ip and d.get('ip') != ip:
                 d['ip'] = ip
                 changed.append('ip')
-            d['interface'] = wg_iface
+            if peer_name and d.get('name') != peer_name:
+                d['name'] = peer_name
+                changed.append('name')
+            d['interface']    = wg_iface
             d['pull_updated'] = datetime.datetime.now().isoformat()
             cf.write_text(json.dumps(d, indent=2))
             label = f"({', '.join(changed)} updated)" if changed else "(no changes)"
-            click.echo(f"  [update] {name:<22}  IP={ip}  {label}")
+            click.echo(f"  [update] {peer_name or pubkey[:20]:<22}  IP={ip}  {label}")
             n_updated += 1
         else:
-            client_data = {
-                'name':        name,
+            if not peer_name:
+                click.echo(f"  [skip] Unnamed peer key={pubkey[:20]}… — cannot create local record without a name")
+                n_skipped += 1
+                continue
+            cf.write_text(json.dumps({
+                'name':        peer_name,
                 'interface':   wg_iface,
                 'ip':          ip,
                 'public_key':  pubkey,
@@ -767,9 +829,8 @@ def pull(ctx, interface, update, refresh_server_key):
                 'keepalive':   25,
                 'created':     datetime.datetime.now().isoformat(),
                 'imported':    True,
-            }
-            cf.write_text(json.dumps(client_data, indent=2))
-            click.echo(f"  [import] {name:<22}  IP={ip}  (no private key — use change-key to rotate)")
+            }, indent=2))
+            click.echo(f"  [import] {peer_name:<22}  IP={ip}  (no private key — use change-key to rotate)")
             n_imported += 1
 
     click.echo()
@@ -778,11 +839,70 @@ def pull(ctx, interface, update, refresh_server_key):
         click.echo("Tip: use  change-key <name>  to assign a fresh keypair to any imported peer.")
 
 
+# ── push ───────────────────────────────────────────────────────────────────────
+
+@cli.command()
+@click.argument('name')
+@click.pass_context
+def push(ctx, name):
+    """Push a single local client configuration to the router.
+
+    If the peer already exists on the router its public key, preshared key,
+    and allowed-address are updated to match the local record.  If it does not
+    exist yet it is created.
+    """
+    cf = CLIENTS_DIR / f"{name}.json"
+    if not cf.exists():
+        click.echo(f"Client '{name}' not found locally.", err=True)
+        sys.exit(1)
+
+    d        = json.loads(cf.read_text())
+    pubkey   = d.get('public_key', '')
+    psk      = d.get('preshared_key', '')
+    client_ip = d.get('ip', '')
+
+    if not pubkey:
+        click.echo(f"Client '{name}' has no public key — run change-key first.", err=True)
+        sys.exit(1)
+    if not client_ip:
+        click.echo(f"Client '{name}' has no IP address.", err=True)
+        sys.exit(1)
+
+    config   = load_config()
+    wg_iface = d.get('interface') or config['wireguard']['interface']
+
+    with make_ssh(ctx) as ssh:
+        peer = find_peer(ssh, name, pubkey)
+        if peer:
+            cmd = (
+                f'/interface/wireguard/peers/set numbers={peer["_idx"]} '
+                f'public-key="{pubkey}" '
+                f'allowed-address={client_ip}/32'
+            )
+            if psk:
+                cmd += f' preshared-key="{psk}"'
+            ssh.run(cmd)
+            click.echo(f"Updated peer '{name}' on router  (IP={client_ip})")
+        else:
+            cmd = (
+                f'/interface/wireguard/peers/add '
+                f'interface={wg_iface} '
+                f'name="{name}" '
+                f'public-key="{pubkey}" '
+                f'allowed-address={client_ip}/32'
+            )
+            if psk:
+                cmd += f' preshared-key="{psk}"'
+            ssh.run(cmd)
+            click.echo(f"Added peer '{name}' to router  (IP={client_ip})")
+
+
 # ── show ───────────────────────────────────────────────────────────────────────
 
 @cli.command()
 @click.argument('name')
-def show(name):
+@click.option('--secret', is_flag=True, help='Also show private key and preshared key.')
+def show(name, secret):
     """Show full details for a locally stored client."""
     cf = CLIENTS_DIR / f"{name}.json"
     if not cf.exists():
@@ -796,6 +916,11 @@ def show(name):
     click.echo(f"IP          : {d['ip']}/32")
     click.echo(f"Interface   : {d['interface']}")
     click.echo(f"Public key  : {d['public_key']}")
+    if secret:
+        priv = d.get('private_key') or '(not stored)'
+        psk  = d.get('preshared_key') or '(not stored)'
+        click.echo(f"Private key : {priv}")
+        click.echo(f"Preshared   : {psk}")
     click.echo(f"AllowedIPs  : {d.get('allowed_ips','0.0.0.0/0, ::/0')}")
     click.echo(f"DNS         : {dns}")
     click.echo(f"Keepalive   : {d.get('keepalive', 25)}")
@@ -967,7 +1092,7 @@ def edit(ctx, name, dns, allowed_ips, keepalive, router_allowed):
 @click.argument('name')
 @click.pass_context
 def change_key(ctx, name):
-    """Regenerate client keypair and update the public key on the router."""
+    """Regenerate client keypair and preshared key, update all keys on the router."""
     cf = CLIENTS_DIR / f"{name}.json"
     if not cf.exists():
         click.echo(f"Client '{name}' not found locally.", err=True)
@@ -975,6 +1100,7 @@ def change_key(ctx, name):
 
     d = json.loads(cf.read_text())
     new_priv, new_pub = generate_keypair()
+    new_psk = generate_psk()
 
     with make_ssh(ctx) as ssh:
         peer = find_peer(ssh, name, d.get('public_key'))
@@ -982,11 +1108,13 @@ def change_key(ctx, name):
             click.echo(f"Peer '{name}' not found on router.", err=True)
             sys.exit(1)
         ssh.run(f'/interface/wireguard/peers/set numbers={peer["_idx"]} '
-                f'public-key="{new_pub}"')
+                f'public-key="{new_pub}" '
+                f'preshared-key="{new_psk}"')
 
-    d['private_key']  = new_priv
-    d['public_key']   = new_pub
-    d['key_rotated']  = datetime.datetime.now().isoformat()
+    d['private_key']   = new_priv
+    d['public_key']    = new_pub
+    d['preshared_key'] = new_psk
+    d['key_rotated']   = datetime.datetime.now().isoformat()
     cf.write_text(json.dumps(d, indent=2))
 
     kf = KEYS_DIR / f"{name}.key"
@@ -1004,10 +1132,14 @@ def change_key(ctx, name):
 @click.argument('name')
 @click.option('--output',       '-o', default=None, help='Output path (default: {name}.conf)')
 @click.option('--stdout',             is_flag=True,  help='Print to stdout instead of file')
+@click.option('--home',               is_flag=True,
+              help='Set AllowedIPs to home_networks from config (home-only tunnel)')
+@click.option('--full-tunnel',        is_flag=True,
+              help='Set AllowedIPs to 0.0.0.0/0, ::/0 regardless of client default')
 @click.option('--split-tunnel', '-s', is_flag=True,
-              help='Limit AllowedIPs to split_networks stored in config instead of full-tunnel')
+              help='Set AllowedIPs to split_networks from config')
 @click.pass_context
-def config_file(ctx, name, output, stdout, split_tunnel):
+def config_file(ctx, name, output, stdout, home, full_tunnel, split_tunnel):
     """Export a standard WireGuard .conf file for a client."""
     cf = CLIENTS_DIR / f"{name}.json"
     if not cf.exists():
@@ -1016,14 +1148,7 @@ def config_file(ctx, name, output, stdout, split_tunnel):
 
     d      = json.loads(cf.read_text())
     server = load_config()['wireguard']
-
-    override = None
-    if split_tunnel:
-        override = server.get('split_networks')
-        if not override:
-            click.echo("No split_networks configured. Run init or import with --split-networks.", err=True)
-            sys.exit(1)
-
+    override = resolve_allowed_override(server, home, split_tunnel, full_tunnel)
     text = build_wg_config(d, server, override_allowed=override)
 
     if stdout:
@@ -1040,10 +1165,14 @@ def config_file(ctx, name, output, stdout, split_tunnel):
 @cli.command()
 @click.argument('name')
 @click.option('--save',         '-s', default=None, help='Save QR code as PNG image')
+@click.option('--home',               is_flag=True,
+              help='Set AllowedIPs to home_networks from config (home-only tunnel)')
+@click.option('--full-tunnel',        is_flag=True,
+              help='Set AllowedIPs to 0.0.0.0/0, ::/0 regardless of client default')
 @click.option('--split-tunnel', is_flag=True,
-              help='Limit AllowedIPs to split_networks stored in config instead of full-tunnel')
+              help='Set AllowedIPs to split_networks from config')
 @click.pass_context
-def qrcode(ctx, name, save, split_tunnel):
+def qrcode(ctx, name, save, home, full_tunnel, split_tunnel):
     """Display QR code for a client config in the terminal (or save as PNG)."""
     if qrcode_lib is None:
         click.echo("qrcode package not installed.  Run:  pip install qrcode[pil]", err=True)
@@ -1056,14 +1185,7 @@ def qrcode(ctx, name, save, split_tunnel):
 
     d      = json.loads(cf.read_text())
     server = load_config()['wireguard']
-
-    override = None
-    if split_tunnel:
-        override = server.get('split_networks')
-        if not override:
-            click.echo("No split_networks configured. Run init or import with --split-networks.", err=True)
-            sys.exit(1)
-
+    override = resolve_allowed_override(server, home, split_tunnel, full_tunnel)
     text = build_wg_config(d, server, override_allowed=override)
 
     qr = qrcode_lib.QRCode(error_correction=qrcode_lib.constants.ERROR_CORRECT_L)
